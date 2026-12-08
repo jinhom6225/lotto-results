@@ -1,0 +1,124 @@
+name: Build lotto results
+
+# Builds docs/lotto_v1.json (served by GitHub Pages from /docs) for the
+# 토요일 로또 app. Every run also:
+#   - sends a Telegram notice for every run, success or failure
+#     (only ~3 scheduled runs a week; TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID;
+#     skipped with a warning if unset)
+#   - re-enables this workflow so GitHub's 60-day inactivity pause on
+#     public-repo schedules never kicks in (keepalive job)
+
+on:
+  schedule:
+    # Draw is Sat ~20:35 KST. KST = UTC+9:
+    #   Sat 21:10 KST = Sat 12:10 UTC, Sat 22:10 KST = Sat 13:10 UTC
+    - cron: "10 12,13 * * 6"
+    #   Sun 09:10 KST = Sun 00:10 UTC
+    - cron: "10 0 * * 0"
+  workflow_dispatch:
+    inputs:
+      force_fail:
+        description: "Fail before building (checks the failure notice)"
+        type: boolean
+        default: false
+
+# Nothing by default; each job asks only for what it needs.
+permissions: {}
+
+concurrency:
+  group: build-lotto
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Forced failure
+        if: inputs.force_fail
+        run: |
+          echo "force_fail=true: failing on purpose to check the Telegram failure notice"
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      # fetch.py exits 1 (leaving docs/lotto_v1.json untouched) on any source
+      # or validation failure. Its last "summary: ..." line goes into the notice.
+      - name: Fetch results
+        id: fetch
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/fetch.log"
+          python scripts/fetch.py --output docs/lotto_v1.json 2>&1 | tee "${log}"
+          summary="$(grep -E '^summary: ' "${log}" | tail -1 | sed 's/^summary: //' || true)"
+          echo "summary=${summary}" >> "${GITHUB_OUTPUT}"
+
+      - name: Commit results if changed
+        id: commit
+        run: |
+          if [ -z "$(git status --porcelain -- docs/lotto_v1.json)" ]; then
+            echo "Results unchanged."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/lotto_v1.json
+          git commit -m "chore: update lotto results $(TZ=Asia/Seoul date +%Y-%m-%dT%H:%M%z)"
+          git pull --rebase origin main
+          git push origin HEAD:main
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Telegram notice
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATUS: ${{ job.status }}
+          SUMMARY: ${{ steps.fetch.outputs.summary }}
+          CHANGED: ${{ steps.commit.outputs.changed }}
+          TRIGGER: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "${STATUS}" = "success" ]; then
+            text="$(printf 'lotto-results 갱신 ✅\n%s\n파일 변경: %s\n실행: %s' \
+              "${SUMMARY:-요약 없음}" "${CHANGED:-false}" "${TRIGGER}")"
+          else
+            text="$(printf '❌ lotto-results 갱신 실패 (%s, %s)\n%s' "${STATUS}" "${TRIGGER}" "${RUN_URL}")"
+          fi
+          echo "${text}"
+          if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set; Telegram notices are off"
+            exit 0
+          fi
+          curl --silent --show-error --fail --max-time 15 -o /dev/null \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            || echo "::warning::Telegram send failed"
+
+  # Re-enabling an enabled workflow is a no-op that counts as activity, so
+  # the schedule is not paused after 60 quiet days. Independent of the build
+  # job so it runs even when building fails.
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api --method PUT "repos/${REPO}/actions/workflows/build.yml/enable" --silent \
+            && echo "keepalive: workflow re-enabled" \
+            || echo "::warning::keepalive: could not re-enable the workflow"
