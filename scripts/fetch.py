@@ -71,7 +71,9 @@ def http_get(url: str, headers: dict, timeout: float = 30.0) -> str:
         final_url = response.geturl()
         if "error" in final_url.lower() and final_url != url:
             raise SourceError(f"redirected to {final_url}")
-        return response.read().decode("utf-8")
+        # errors="replace": a block page in another encoding (EUC-KR) then
+        # fails JSON parsing as a SourceError instead of crashing.
+        return response.read().decode("utf-8", errors="replace")
 
 
 NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError)

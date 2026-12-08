@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -221,6 +222,65 @@ class ExpectedRoundTest(unittest.TestCase):
         for now, expected in cases:
             with self.subTest(now):
                 self.assertEqual(fetch.expected_round(now), expected)
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, final_url: str):
+        self.body, self.final_url = body, final_url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def geturl(self):
+        return self.final_url
+
+    def read(self):
+        return self.body
+
+
+class HttpGetTest(unittest.TestCase):
+    def test_non_utf8_block_page_becomes_source_error(self):
+        body = "<html>접근이 차단되었습니다</html>".encode("euc-kr")
+        response = FakeResponse(body, fetch.PRIMARY_URL)
+        with mock.patch.object(fetch.urllib.request, "urlopen", return_value=response):
+            text = fetch.http_get(fetch.PRIMARY_URL, fetch.PRIMARY_HEADERS)
+        with self.assertRaises(fetch.SourceError):
+            fetch.parse_primary(text)
+
+    def test_redirect_to_error_page_is_source_error(self):
+        response = FakeResponse(b"<html/>", "https://www.dhlottery.co.kr/error.html")
+        with mock.patch.object(fetch.urllib.request, "urlopen", return_value=response):
+            with self.assertRaises(fetch.SourceError):
+                fetch.http_get(fetch.PRIMARY_URL, fetch.PRIMARY_HEADERS)
+
+    def test_sends_headers(self):
+        response = FakeResponse(b"{}", fetch.PRIMARY_URL)
+        with mock.patch.object(fetch.urllib.request, "urlopen",
+                               return_value=response) as urlopen:
+            self.assertEqual(fetch.http_get(fetch.PRIMARY_URL, fetch.PRIMARY_HEADERS), "{}")
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Referer"), fetch.PRIMARY_HEADERS["Referer"])
+
+    def test_main_falls_back_when_primary_is_a_euc_kr_page(self):
+        body = "<html>차단</html>".encode("euc-kr")
+
+        def transport(url, headers):
+            if url == fetch.PRIMARY_URL:
+                with mock.patch.object(fetch.urllib.request, "urlopen",
+                                       return_value=FakeResponse(body, url)):
+                    return fetch.http_get(url, headers)
+            if url == fetch.MIRROR_ALL_URL:
+                return MIRROR_ALL_TEXT
+            raise urllib.error.URLError("offline")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "lotto_v1.json"
+            code, out = run_main(transport, output)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(json.loads(output.read_text())["source"], "smok95")
 
 
 class FetchTextTest(unittest.TestCase):
