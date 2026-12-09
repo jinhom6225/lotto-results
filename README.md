@@ -124,3 +124,4 @@ python3 scripts/fetch.py --output docs/lotto_v1.json
 ```
 
 Python 3.12 이상, 표준 라이브러리만 씁니다. 테스트 fixture(`tests/fixtures/`)는 2026-12-08에 저장한 실제 응답입니다(동행복권 전체 JSON, smok95 `all.json`·`latest.json`).
+# lotto-results
